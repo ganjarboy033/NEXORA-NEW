@@ -172,7 +172,7 @@ fun NxField(
         textStyle = TextStyle(fontSize = 13.sp, color = c.text),
         shape = RoundedCornerShape(10.dp),
         visualTransformation = if (secret && !reveal) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboard),
+        keyboardOptions = KeyboardOptions(keyboardType = if (secret && keyboard == KeyboardType.Text) KeyboardType.Password else keyboard),
         trailingIcon = trailing,
         colors = OutlinedTextFieldDefaults.colors(
             focusedTextColor = c.text, unfocusedTextColor = c.text, disabledTextColor = c.muted,

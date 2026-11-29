@@ -3,12 +3,15 @@ package dev.gsprasada.nexoracloud
 import android.content.Context
 import android.util.Base64
 import java.io.File
+import java.security.GeneralSecurityException
 import java.security.SecureRandom
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -74,6 +77,7 @@ object NexoraBackup {
     const val FORMAT_ENCRYPTED = "nexora-backup-enc"
     const val VERSION = 1
     private const val ITERATIONS = 210_000
+    private const val KDF_NAME = "PBKDF2WithHmacSHA256"
     private const val MAX_BYTES = 50L * 1024 * 1024
 
     /** Preferensi yang boleh dibackup/dipulihkan (allowlist; berkas dari luar tidak dapat menyentuh yang lain). */
@@ -154,36 +158,79 @@ object NexoraBackup {
 
     // ------------------------------------------------------------------ enkripsi
 
-    private fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val bytes = factory.generateSecret(PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)).encoded
-        return SecretKeySpec(bytes, "AES")
+    /** PBKDF2-HMAC-SHA256 murni (RFC 8018) atas byte UTF-8: hasilnya identik di semua perangkat & versi Android. */
+    internal fun pbkdf2(password: ByteArray, salt: ByteArray, iterations: Int, length: Int = 32): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(password, "HmacSHA256"))
+        val out = ByteArray(length)
+        var offset = 0
+        var block = 1
+        while (offset < length) {
+            mac.update(salt)
+            mac.update(byteArrayOf((block ushr 24).toByte(), (block ushr 16).toByte(), (block ushr 8).toByte(), block.toByte()))
+            var u = mac.doFinal()
+            val t = u.copyOf()
+            for (i in 1 until iterations) {
+                u = mac.doFinal(u)
+                for (j in t.indices) t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+            }
+            val n = minOf(t.size, length - offset)
+            System.arraycopy(t, 0, out, offset, n)
+            offset += n
+            block++
+        }
+        return out
+    }
+
+    private fun isAscii(text: String) = text.all { it.code < 128 }
+
+    /** Kunci lama (SecretKeyFactory). Untuk sandi non-ASCII, hasilnya bergantung versi Android (8-bit vs UTF-8). */
+    private fun legacyKeyBytes(passphrase: String, salt: ByteArray, iterations: Int): ByteArray =
+        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)).encoded
+
+    /** Kunci baku: ASCII memakai pustaka sistem (identik dengan UTF-8), selain itu implementasi UTF-8 sendiri. */
+    private fun standardKeyBytes(passphrase: String, salt: ByteArray, iterations: Int): ByteArray =
+        if (isAscii(passphrase)) legacyKeyBytes(passphrase, salt, iterations) else pbkdf2(passphrase.toByteArray(Charsets.UTF_8), salt, iterations)
+
+    /** Variasi sandi yang dicoba saat dekripsi: apa adanya, ternormalisasi (NFC), tanpa spasi tepi, dan dengan spasi akhir (ulah IME). */
+    private fun passphraseCandidates(passphrase: String): List<String> {
+        val nfc = Normalizer.normalize(passphrase, Normalizer.Form.NFC)
+        val trimmed = passphrase.trim()
+        return listOf(passphrase, nfc, trimmed, Normalizer.normalize(trimmed, Normalizer.Form.NFC), "$passphrase ").distinct().filter { it.isNotEmpty() }
     }
 
     private fun b64(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.NO_WRAP)
-    private fun unb64(text: String) = Base64.decode(text, Base64.NO_WRAP)
+    private fun unb64(text: String) = Base64.decode(text.trim(), Base64.DEFAULT)
 
-    /** Mengubah JSON menjadi byte berkas. Kata sandi tidak kosong = terenkripsi AES-256-GCM (kunci dari PBKDF2). */
+    /** Mengubah JSON menjadi byte berkas. Kata sandi tidak kosong = terenkripsi AES-256-GCM (kunci dari PBKDF2, sandi UTF-8 NFC). */
     fun encode(json: JSONObject, passphrase: String?): ByteArray {
         val plain = json.toString(2).toByteArray(Charsets.UTF_8)
         if (passphrase.isNullOrEmpty()) return plain
         val random = SecureRandom()
         val salt = ByteArray(16).also { random.nextBytes(it) }
         val iv = ByteArray(12).also { random.nextBytes(it) }
+        val key = standardKeyBytes(Normalizer.normalize(passphrase, Normalizer.Form.NFC), salt, ITERATIONS)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, deriveKey(passphrase, salt, ITERATIONS), GCMParameterSpec(128, iv))
-        cipher.updateAAD(FORMAT_ENCRYPTED.toByteArray())
-        val wrapper = JSONObject().put("format", FORMAT_ENCRYPTED).put("version", VERSION).put("kdf", "PBKDF2WithHmacSHA256")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD(FORMAT_ENCRYPTED.toByteArray(Charsets.UTF_8))
+        val wrapper = JSONObject().put("format", FORMAT_ENCRYPTED).put("version", VERSION).put("kdf", KDF_NAME)
             .put("iterations", ITERATIONS).put("salt", b64(salt)).put("iv", b64(iv)).put("data", b64(cipher.doFinal(plain)))
         return wrapper.toString(2).toByteArray(Charsets.UTF_8)
     }
 
     private fun parseRoot(bytes: ByteArray): JSONObject {
         if (bytes.size > MAX_BYTES) throw BackupException("Berkas backup terlalu besar (maksimal 50 MB).")
-        return try { JSONObject(String(bytes, Charsets.UTF_8)) } catch (e: Exception) { throw BackupException("Berkas bukan backup Nexora yang valid.") }
+        return try { JSONObject(String(bytes, Charsets.UTF_8).removePrefix("\uFEFF").trim()) } catch (e: Exception) { throw BackupException("Berkas bukan backup Nexora yang valid.") }
     }
 
     fun isEncrypted(bytes: ByteArray): Boolean = runCatching { parseRoot(bytes).optString("format") == FORMAT_ENCRYPTED }.getOrDefault(false)
+
+    private fun gcmDecrypt(root: JSONObject, key: ByteArray): ByteArray? = try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, unb64(root.getString("iv"))))
+        cipher.updateAAD(FORMAT_ENCRYPTED.toByteArray(Charsets.UTF_8))
+        cipher.doFinal(unb64(root.getString("data")))
+    } catch (e: GeneralSecurityException) { null } // tag GCM tidak cocok = kunci salah
 
     /** Membaca byte berkas menjadi JSON backup (mendekripsi bila perlu). */
     fun decode(bytes: ByteArray, passphrase: String?): JSONObject {
@@ -192,16 +239,29 @@ object NexoraBackup {
             FORMAT -> root
             FORMAT_ENCRYPTED -> {
                 if (passphrase.isNullOrEmpty()) throw BackupException("Backup ini terenkripsi. Masukkan kata sandi.")
+                var salt = ByteArray(0)
+                var iterations = ITERATIONS
                 try {
-                    val iterations = root.optInt("iterations", ITERATIONS).coerceIn(1, 2_000_000)
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, deriveKey(passphrase, unb64(root.getString("salt")), iterations), GCMParameterSpec(128, unb64(root.getString("iv"))))
-                    cipher.updateAAD(FORMAT_ENCRYPTED.toByteArray())
-                    JSONObject(String(cipher.doFinal(unb64(root.getString("data"))), Charsets.UTF_8))
-                } catch (e: Exception) {
-                    // GeneralSecurityException (tag GCM salah), Base64/JSON rusak, dsb.
-                    throw BackupException("Kata sandi salah atau berkas rusak.")
+                    salt = unb64(root.getString("salt"))
+                    iterations = root.optInt("iterations", ITERATIONS).coerceIn(1, 2_000_000)
+                    unb64(root.getString("iv")); unb64(root.getString("data"))
+                } catch (e: Exception) { throw BackupException("Berkas backup rusak (header enkripsi tidak lengkap).") }
+                var plain: ByteArray? = null
+                val tried = HashSet<String>() // kunci yang sama tidak diturunkan dua kali
+                for (candidate in passphraseCandidates(passphrase)) {
+                    val keys = ArrayList<ByteArray>()
+                    keys.add(standardKeyBytes(candidate, salt, iterations))
+                    if (!isAscii(candidate)) keys.add(legacyKeyBytes(candidate, salt, iterations)) // backup lama (sebelum perbaikan)
+                    for (key in keys) {
+                        if (!tried.add(b64(key))) continue
+                        plain = gcmDecrypt(root, key)
+                        if (plain != null) break
+                    }
+                    if (plain != null) break
                 }
+                if (plain == null) throw BackupException("Kata sandi salah, atau berkas backup rusak/terpotong.")
+                try { JSONObject(String(plain, Charsets.UTF_8).removePrefix("\uFEFF")) }
+                catch (e: Exception) { throw BackupException("Isi backup rusak setelah didekripsi.") }
             }
             else -> throw BackupException("Format backup tidak dikenali.")
         }

@@ -58,12 +58,13 @@ object NxTransferEngine {
     fun downloadTreeUri(context: Context): String? =
         context.getSharedPreferences("nexora", Context.MODE_PRIVATE).getString("folder_uri", null)
 
-    /** Memasukkan unggahan ke antrean. [folder] null = ikuti pola arsip. Mengembalikan ID transfer. */
-    fun enqueueUpload(context: Context, db: LocalFileDatabase, path: String, name: String, folder: String?, label: String = "Unggahan cloud"): Long {
-        val transferId = db.addTransfer(name, label)
+    /** Memasukkan unggahan ke antrean. [folder] null = ikuti pola arsip. Mengembalikan ID transfer. [existingId] dipakai saat melanjutkan transfer yang dijeda. */
+    fun enqueueUpload(context: Context, db: LocalFileDatabase, path: String, name: String, folder: String?, label: String = "Unggahan cloud", existingId: Long? = null): Long {
+        val transferId = existingId ?: db.addTransfer(name, label)
         val data = Data.Builder().putLong(CloudTransferWorker.KEY_TRANSFER_ID, transferId)
             .putString(CloudTransferWorker.KEY_ACTION, CloudTransferWorker.ACTION_UPLOAD)
             .putString(CloudTransferWorker.KEY_SOURCE_PATH, path)
+            .putString(CloudTransferWorker.KEY_NAME, name)
         if (folder != null) data.putString(CloudTransferWorker.KEY_FOLDER, folder)
         val request = OneTimeWorkRequestBuilder<CloudTransferWorker>()
             .setConstraints(networkConstraints(context))
@@ -75,8 +76,12 @@ object NxTransferEngine {
         return transferId
     }
 
-    fun enqueueCloudDownload(context: Context, db: LocalFileDatabase, cloudId: Long, name: String, mime: String, treeUri: String, label: String = "Unduhan cloud"): Long {
-        val transferId = db.addTransfer(name, label)
+    /** [subDir] = subfolder relatif di dalam folder tujuan (struktur folder dipertahankan); [moveSource] = soft-delete sumber Telegram setelah sukses. */
+    fun enqueueCloudDownload(
+        context: Context, db: LocalFileDatabase, cloudId: Long, name: String, mime: String, treeUri: String, label: String = "Unduhan cloud",
+        subDir: String = "", moveSource: Boolean = false, existingId: Long? = null
+    ): Long {
+        val transferId = existingId ?: db.addTransfer(name, label)
         val request = OneTimeWorkRequestBuilder<CloudTransferWorker>()
             .setConstraints(networkConstraints(context))
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
@@ -84,53 +89,131 @@ object NxTransferEngine {
                 Data.Builder().putLong(CloudTransferWorker.KEY_TRANSFER_ID, transferId)
                     .putString(CloudTransferWorker.KEY_ACTION, CloudTransferWorker.ACTION_DOWNLOAD)
                     .putLong(CloudTransferWorker.KEY_CLOUD_ID, cloudId).putString(CloudTransferWorker.KEY_TREE_URI, treeUri)
-                    .putString(CloudTransferWorker.KEY_NAME, name).putString(CloudTransferWorker.KEY_MIME, mime).build()
+                    .putString(CloudTransferWorker.KEY_NAME, name).putString(CloudTransferWorker.KEY_MIME, mime)
+                    .putString(CloudTransferWorker.KEY_SUBDIR, subDir).putBoolean(CloudTransferWorker.KEY_MOVE, moveSource).build()
             ).addTag("nexora-cloud-transfer-$transferId").build()
         db.attachWork(transferId, request.id.toString())
         WorkManager.getInstance(context).enqueue(request)
-        saveRetry(context, transferId, JSONObject().put("type", "download").put("cloudId", cloudId).put("name", name).put("mime", mime).put("tree", treeUri))
+        saveRetry(context, transferId, JSONObject().put("type", "download").put("cloudId", cloudId).put("name", name).put("mime", mime).put("tree", treeUri)
+            .put("sub", subDir).put("move", moveSource))
         return transferId
     }
 
-    fun enqueueLocalSave(context: Context, db: LocalFileDatabase, path: String, name: String, treeUri: String): Long {
-        val transferId = db.addTransfer(name, "Unduhan lokal")
+    fun enqueueLocalSave(
+        context: Context, db: LocalFileDatabase, path: String, name: String, treeUri: String,
+        subDir: String = "", deleteSource: Boolean = false, existingId: Long? = null
+    ): Long {
+        val transferId = existingId ?: db.addTransfer(name, "Unduhan lokal")
         val request = OneTimeWorkRequestBuilder<LocalCopyWorker>()
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 20, TimeUnit.SECONDS)
             .setInputData(
                 Data.Builder().putLong(LocalCopyWorker.KEY_TRANSFER_ID, transferId)
-                    .putString(LocalCopyWorker.KEY_SOURCE_PATH, path).putString(LocalCopyWorker.KEY_TREE_URI, treeUri).build()
+                    .putString(LocalCopyWorker.KEY_SOURCE_PATH, path).putString(LocalCopyWorker.KEY_TREE_URI, treeUri)
+                    .putString(LocalCopyWorker.KEY_SUBDIR, subDir).putBoolean(LocalCopyWorker.KEY_DELETE_SOURCE, deleteSource).build()
             ).addTag("nexora-transfer-$transferId").build()
         db.attachWork(transferId, request.id.toString())
         WorkManager.getInstance(context).enqueue(request)
-        saveRetry(context, transferId, JSONObject().put("type", "local").put("path", path).put("name", name).put("tree", treeUri))
+        saveRetry(context, transferId, JSONObject().put("type", "local").put("path", path).put("name", name).put("tree", treeUri)
+            .put("sub", subDir).put("delete", deleteSource))
         return transferId
     }
 
-    /** True bila transfer lama dapat diulang (data pemicunya tersimpan). Transfer sebelum versi ini tidak dapat diulang. */
+    /** Unggahan ke GitHub / Google Drive / Google Photos lewat WorkManager (dapat dijeda, dilanjutkan, dan diulang). */
+    fun enqueueRemoteUpload(
+        context: Context, db: LocalFileDatabase, provider: String, path: String, name: String, destFolder: String,
+        label: String, existingId: Long? = null
+    ): Long {
+        val transferId = existingId ?: db.addTransfer(name, label)
+        val request = OneTimeWorkRequestBuilder<CloudTransferWorker>()
+            .setConstraints(networkConstraints(context))
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .setInputData(
+                Data.Builder().putLong(CloudTransferWorker.KEY_TRANSFER_ID, transferId)
+                    .putString(CloudTransferWorker.KEY_ACTION, CloudTransferWorker.ACTION_REMOTE_UPLOAD)
+                    .putString(CloudTransferWorker.KEY_PROVIDER, provider).putString(CloudTransferWorker.KEY_SOURCE_PATH, path)
+                    .putString(CloudTransferWorker.KEY_NAME, name).putString(CloudTransferWorker.KEY_FOLDER, destFolder).build()
+            ).addTag("nexora-cloud-transfer-$transferId").build()
+        db.attachWork(transferId, request.id.toString())
+        WorkManager.getInstance(context).enqueue(request)
+        saveRetry(context, transferId, JSONObject().put("type", "remote_upload").put("provider", provider).put("path", path).put("name", name).put("folder", destFolder))
+        return transferId
+    }
+
+    /** Unduhan langsung dari GitHub / Google Drive / Google Photos ke folder SAF (struktur folder lewat [subDir]). */
+    fun enqueueRemoteDownload(
+        context: Context, db: LocalFileDatabase, provider: String, entry: RemoteEntry, treeUri: String,
+        subDir: String = "", label: String = "Unduhan cloud", existingId: Long? = null
+    ): Long {
+        val transferId = existingId ?: db.addTransfer(entry.name, label)
+        val entryJson = JSONObject().put("id", entry.id).put("name", entry.name).put("folder", entry.folder).put("size", entry.size)
+            .put("mime", entry.mime).put("modified", entry.modified).put("sha", entry.sha).put("extra", entry.extra).toString()
+        val request = OneTimeWorkRequestBuilder<CloudTransferWorker>()
+            .setConstraints(networkConstraints(context))
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .setInputData(
+                Data.Builder().putLong(CloudTransferWorker.KEY_TRANSFER_ID, transferId)
+                    .putString(CloudTransferWorker.KEY_ACTION, CloudTransferWorker.ACTION_REMOTE_DOWNLOAD)
+                    .putString(CloudTransferWorker.KEY_PROVIDER, provider).putString(CloudTransferWorker.KEY_ENTRY, entryJson)
+                    .putString(CloudTransferWorker.KEY_TREE_URI, treeUri).putString(CloudTransferWorker.KEY_SUBDIR, subDir)
+                    .putString(CloudTransferWorker.KEY_NAME, entry.name).build()
+            ).addTag("nexora-cloud-transfer-$transferId").build()
+        db.attachWork(transferId, request.id.toString())
+        WorkManager.getInstance(context).enqueue(request)
+        saveRetry(context, transferId, JSONObject().put("type", "remote_download").put("provider", provider).put("entry", JSONObject(entryJson))
+            .put("tree", treeUri).put("sub", subDir))
+        return transferId
+    }
+
+    /** True bila transfer lama dapat diulang/dilanjutkan (data pemicunya tersimpan). */
     fun canRetry(context: Context, record: TransferRecord): Boolean = retryPrefs(context).contains("t${record.id}")
 
-    /** Mengulang transfer gagal sebagai transfer baru dengan parameter yang sama. */
-    fun retry(context: Context, db: LocalFileDatabase, record: TransferRecord): Boolean {
-        val raw = retryPrefs(context).getString("t${record.id}", null) ?: return false
-        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return false
+    /** Memasukkan ulang transfer dari spesifikasi tersimpan. [existingId] != null = melanjutkan transfer yang sama. */
+    internal fun dispatch(context: Context, db: LocalFileDatabase, json: JSONObject, label: String, existingId: Long?): Boolean {
         when (json.optString("type")) {
             "upload" -> {
                 val path = json.optString("path")
                 if (!File(path).isFile) return false
                 val folder = if (json.isNull("folder")) null else json.optString("folder")
-                enqueueUpload(context, db, path, json.optString("name"), folder, record.direction)
+                enqueueUpload(context, db, path, json.optString("name"), folder, label, existingId)
             }
-            "download" -> enqueueCloudDownload(context, db, json.optLong("cloudId"), json.optString("name"), json.optString("mime"), json.optString("tree"), record.direction)
+            "download" -> enqueueCloudDownload(
+                context, db, json.optLong("cloudId"), json.optString("name"), json.optString("mime"), json.optString("tree"), label,
+                json.optString("sub"), json.optBoolean("move"), existingId
+            )
             "local" -> {
                 val path = json.optString("path")
                 if (!File(path).isFile) return false
-                enqueueLocalSave(context, db, path, json.optString("name"), json.optString("tree"))
+                enqueueLocalSave(context, db, path, json.optString("name"), json.optString("tree"), json.optString("sub"), json.optBoolean("delete"), existingId)
+            }
+            "remote_upload" -> {
+                val path = json.optString("path")
+                if (!File(path).isFile) return false
+                enqueueRemoteUpload(context, db, json.optString("provider"), path, json.optString("name"), json.optString("folder"), label, existingId)
+            }
+            "remote_download" -> {
+                val e = json.optJSONObject("entry") ?: return false
+                val entry = RemoteEntry(e.optString("id"), e.optString("name"), e.optString("folder"), false, e.optLong("size"), e.optString("mime"),
+                    e.optString("modified"), e.optString("sha"), e.optString("extra"))
+                enqueueRemoteDownload(context, db, json.optString("provider"), entry, json.optString("tree"), json.optString("sub"), label, existingId)
             }
             else -> return false
         }
-        retryPrefs(context).edit().remove("t${record.id}").apply()
         return true
     }
+
+    /** Mengulang transfer gagal sebagai transfer baru dengan parameter yang sama (catatan gagal lama diganti oleh yang baru). */
+    fun retry(context: Context, db: LocalFileDatabase, record: TransferRecord): Boolean {
+        val raw = retryPrefs(context).getString("t${record.id}", null) ?: return false
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return false
+        if (!dispatch(context, db, json, record.direction, null)) return false
+        retryPrefs(context).edit().remove("t${record.id}").apply()
+        db.deleteTransfer(record.id)
+        return true
+    }
+
+    /** Spesifikasi tersimpan sebuah transfer (dipakai jeda/lanjut). */
+    internal fun spec(context: Context, id: Long): JSONObject? =
+        retryPrefs(context).getString("t$id", null)?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
 
     // ------------------------------------------------------------------ pipeline unggah
 
@@ -199,18 +282,11 @@ object NxTransferEngine {
             if (file == null) { failed++; continue }
             imported++
             if (provider != "tdlib" && provider != "lokal") {
-                // Penyimpanan jarak jauh (GitHub / Google Drive / Google Photos): unggah langsung, tercatat di riwayat transfer.
+                // Penyimpanan jarak jauh (GitHub / Google Drive / Google Photos): masuk antrean WorkManager (dapat dijeda & diulang).
                 val store = NxRemotes.byId(context, provider)
                 if (store == null || !store.isConnected()) { failed++; continue }
-                val transferId = db.addTransfer(file.name, "Unggahan ${store.label}")
-                try {
-                    store.upload(joinFolder(destFolder, source.relativeDir), file, file.name) { done, total -> db.updateTransferProgress(transferId, done, total) }
-                    db.updateTransfer(transferId, "Selesai", "Berhasil diunggah ke ${store.label}")
-                    queued++
-                } catch (e: Exception) {
-                    db.updateTransfer(transferId, "Gagal", e.message ?: "Unggahan gagal")
-                    failed++
-                }
+                enqueueRemoteUpload(context, db, provider, file.absolutePath, file.name, joinFolder(destFolder, source.relativeDir), "Unggahan ${store.label}")
+                queued++
                 continue
             }
             if (provider != "tdlib") continue
@@ -232,7 +308,7 @@ object NxTransferEngine {
         return buildString {
             append("$imported berkas disiapkan")
             if (provider == "tdlib") append(", $queued masuk antrean upload Telegram")
-            else if (provider != "lokal") append(", $queued berhasil diunggah")
+            else if (provider != "lokal") append(", $queued masuk antrean unggah")
             if (tooBig > 0) append(", $tooBig dilewati (melebihi batas ukuran)")
             if (failed > 0) append(", $failed gagal diproses")
             append(".")

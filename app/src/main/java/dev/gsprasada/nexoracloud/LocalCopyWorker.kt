@@ -18,6 +18,7 @@ class LocalCopyWorker(appContext: Context, params: WorkerParameters) : Coroutine
         val source = File(sourcePath)
         if (!source.isFile) return fail(transferId, "File sumber sudah tidak tersedia")
         val db = LocalFileDatabase(applicationContext)
+        if (transferId >= 0 && db.transferStatus(transferId) == "Dijeda") return Result.success()
         return try {
             db.updateTransfer(transferId, "Berjalan", "Menyiapkan transfer")
             val treeUri = Uri.parse(treeString)
@@ -26,8 +27,10 @@ class LocalCopyWorker(appContext: Context, params: WorkerParameters) : Coroutine
             if (!folder.canWrite()) return fail(transferId, "Folder tujuan tidak memiliki izin tulis")
             val ext = source.extension.lowercase()
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-            val outputName = uniqueName(folder, source.name)
-            val output = folder.createFile(mime, outputName) ?: return fail(transferId, "Gagal membuat file tujuan")
+            val sub = inputData.getString(KEY_SUBDIR).orEmpty()
+            val parent = if (sub.isBlank()) folder else NxSaf.ensureDir(folder, sub) ?: return fail(transferId, "Gagal membuat subfolder \"$sub\" di folder tujuan")
+            val outputName = uniqueName(parent, source.name)
+            val output = parent.createFile(mime, outputName) ?: return fail(transferId, "Gagal membuat file tujuan")
             try {
                 val total = source.length().coerceAtLeast(1L)
                 var copied = 0L
@@ -47,20 +50,36 @@ class LocalCopyWorker(appContext: Context, params: WorkerParameters) : Coroutine
                         out.flush()
                     } ?: throw IllegalStateException("Tidak dapat membuka aliran keluaran")
                 }
-                db.updateTransfer(transferId, "Selesai", "Tersimpan sebagai $outputName")
+                var note = "Tersimpan sebagai $outputName"
+                if (inputData.getBoolean(KEY_DELETE_SOURCE, false)) {
+                    // Pindah: hapus sumber pustaka hanya setelah salinan selesai.
+                    if (source.delete()) { note += " • sumber dihapus dari pustaka"; runCatching { db.reconcile(source.parentFile ?: File(applicationContext.filesDir, "berkas")) } }
+                    else note += " • sumber gagal dihapus"
+                }
+                db.updateTransfer(transferId, "Selesai", note)
                 Result.success()
             } catch (e: Exception) {
                 output.delete()
                 throw e
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (NxTransferControl.isPauseRequested(transferId)) db.updateTransfer(transferId, "Dijeda", "Dijeda pengguna")
+            else db.updateTransfer(transferId, "Dibatalkan", "Transfer dibatalkan pengguna")
+            throw e
         } catch (e: InterruptedException) {
-            db.updateTransfer(transferId, "Dibatalkan", e.message ?: "Transfer dibatalkan")
+            if (NxTransferControl.isPauseRequested(transferId)) db.updateTransfer(transferId, "Dijeda", "Dijeda pengguna")
+            else db.updateTransfer(transferId, "Dibatalkan", e.message ?: "Transfer dibatalkan")
             Result.failure()
         } catch (e: java.io.IOException) {
-            db.updateTransfer(transferId, "Menunggu", "Gangguan I/O; WorkManager akan mencoba ulang")
-            Result.retry()
+            if (runAttemptCount < CloudTransferWorker.MAX_ATTEMPTS) {
+                db.updateTransfer(transferId, "Menunggu", "Percobaan ${runAttemptCount + 1}/${CloudTransferWorker.MAX_ATTEMPTS} akan diulang otomatis • ${NxTransferControl.describeError(e)}")
+                Result.retry()
+            } else {
+                db.updateTransfer(transferId, "Gagal", NxTransferControl.describeError(e))
+                Result.failure()
+            }
         } catch (e: Exception) {
-            db.updateTransfer(transferId, "Gagal", e.localizedMessage ?: "Kesalahan transfer")
+            db.updateTransfer(transferId, "Gagal", NxTransferControl.describeError(e))
             Result.failure()
         }
     }
@@ -86,6 +105,8 @@ class LocalCopyWorker(appContext: Context, params: WorkerParameters) : Coroutine
         const val KEY_TRANSFER_ID = "transfer_id"
         const val KEY_SOURCE_PATH = "source_path"
         const val KEY_TREE_URI = "tree_uri"
+        const val KEY_SUBDIR = "subdir"
+        const val KEY_DELETE_SOURCE = "delete_source"
         const val KEY_PROGRESS = "progress"
         const val KEY_COPIED = "copied"
         const val KEY_TOTAL = "total"

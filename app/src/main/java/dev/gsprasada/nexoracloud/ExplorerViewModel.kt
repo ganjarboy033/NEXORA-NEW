@@ -495,6 +495,7 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
      * menghapus sumber sebelum unggahan terbukti berhasil.
      */
     fun transferItems(targets: List<NxItem>, dest: NxTarget, move: Boolean) = operate {
+        if (dest.source == "device") return@operate transferToDevice(targets, move)
         var ok = 0
         var failed = 0
         var deferred = 0
@@ -686,6 +687,77 @@ class ExplorerViewModel(app: Application) : AndroidViewModel(app) {
             }
             showToast(message)
         }
+    }
+
+    // ------------------------------------------------------------------ unduh batch (multi-file & multi-folder)
+
+    /** Mengantre satu berkas ke folder SAF [tree] pada subfolder [sub]. [move] = hapus/pindahkan sumber setelah salinan sukses (hanya Telegram & pustaka lokal). */
+    private fun enqueueOneToTree(f: NxItem, tree: String, sub: String, useCache: Boolean, move: Boolean) {
+        val cached = if (useCache && !move) cacheFile(f)?.takeIf { it.isFile && it.length() > 0 } else null
+        when {
+            cached != null -> NxTransferEngine.enqueueLocalSave(ctx, db, cached.absolutePath, f.name, tree, sub)
+            f.source == "tdlib" -> NxTransferEngine.enqueueCloudDownload(ctx, db, f.cloudId, f.name, f.mime, tree, "Unduhan cloud", sub, move)
+            f.source == "lokal" -> {
+                check(File(f.localPath.orEmpty()).isFile) { "Berkas lokal ${f.name} tidak ditemukan." }
+                NxTransferEngine.enqueueLocalSave(ctx, db, f.localPath.orEmpty(), f.name, tree, sub, move)
+            }
+            else -> {
+                val store = remoteStore(f)
+                check(store.isConnected()) { "${store.label} belum login." }
+                NxTransferEngine.enqueueRemoteDownload(ctx, db, f.source, toRemoteEntry(f), tree, sub, "Unduhan ${store.label}")
+            }
+        }
+    }
+
+    /**
+     * Mengantre banyak berkas dan/atau folder sekaligus. Folder diperluas secara rekursif dan struktur direktorinya dipertahankan
+     * (subfolder dibuat di folder tujuan). Setiap berkas menjadi satu item antrean yang dapat dijeda/dilanjutkan di halaman Transfer.
+     */
+    private fun queueBatch(targets: List<NxItem>, tree: String, useCache: Boolean, move: Boolean): String {
+        var queued = 0
+        var failed = 0
+        var folders = 0
+        var empty = 0
+        var firstError = ""
+        for (t in targets) {
+            val files = if (t.isFolder) { folders++; filesOf(listOf(t)) } else listOf(t)
+            if (t.isFolder && files.isEmpty()) empty++
+            for (f in files) {
+                val sub = if (t.isFolder) joinPath(t.name, f.folder.removePrefix(t.fullPath)) else ""
+                try { enqueueOneToTree(f, tree, sub, useCache, move); queued++ }
+                catch (e: Exception) { failed++; if (firstError.isEmpty()) firstError = e.message ?: e.javaClass.simpleName; AppLog.err("Antre ${f.name} gagal: ${e.message}") }
+            }
+        }
+        return buildString {
+            append("$queued berkas masuk antrean")
+            if (folders > 0) append(" (dari $folders folder, struktur dipertahankan)")
+            if (empty > 0) append(", $empty folder kosong dilewati")
+            if (failed > 0) append(", $failed gagal diantre ($firstError)")
+            append(". Pantau/jeda di halaman Transfer.")
+        }
+    }
+
+    /** Unduh banyak berkas & folder ke folder SAF pilihan (batch). */
+    fun enqueueBatchDownload(targets: List<NxItem>, treeUri: String?, useCache: Boolean = true) {
+        viewModelScope.launch {
+            val message = withContext(Dispatchers.IO) {
+                when {
+                    treeUri.isNullOrBlank() -> "Pilih folder tujuan terlebih dahulu."
+                    targets.isEmpty() -> "Pilih berkas atau folder terlebih dahulu."
+                    else -> queueBatch(targets, treeUri, useCache, false)
+                }
+            }
+            showToast(message)
+            setBatch(false)
+        }
+    }
+
+    /** Pindah/salin ke folder custom (mis. Kartu SD) lewat SAF. Sumber hanya dihapus untuk pustaka lokal & Telegram (ke Sampah, dapat dipulihkan) setelah salinan sukses. */
+    private fun transferToDevice(targets: List<NxItem>, move: Boolean): String {
+        val tree = NxCustomFolder.get(ctx) ?: return "Pilih folder tujuan (Kartu SD / penyimpanan eksternal) terlebih dahulu."
+        if (!NxSaf.canWrite(ctx, tree)) return "Izin tulis folder tujuan hilang. Pilih ulang folder tujuan."
+        val base = queueBatch(targets, tree, true, move)
+        return if (move) "$base Sumber GitHub/Drive tidak dihapus otomatis." else base
     }
 
     /** Menyalin berkas lokal ke Telegram ([folder] tujuan). */

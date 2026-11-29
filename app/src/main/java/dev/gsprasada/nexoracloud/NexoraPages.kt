@@ -30,6 +30,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.work.WorkManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -53,7 +56,7 @@ fun NxPageHost(
     settings: NxSettings
 ) {
     when (id) {
-        "upload" -> NxUploadPage(vm, actions, onBack, onConfirm)
+        "upload" -> NxUploadPage(vm, actions, onBack, onConfirm, onOpenPage)
         "tgconfig" -> NxTgConfigPage(onBack, onConfirm)
         "channels" -> NxChannelsPage(vm, onBack, actions.openLogin)
         "backup" -> NxBackupPage(vm, actions, onBack, onConfirm)
@@ -102,7 +105,7 @@ private fun Note(text: String) {
 // ------------------------------------------------------------------ Upload
 
 @Composable
-private fun NxUploadPage(vm: ExplorerViewModel, actions: NexoraActions, onBack: () -> Unit, onConfirm: NxConfirm) {
+private fun NxUploadPage(vm: ExplorerViewModel, actions: NexoraActions, onBack: () -> Unit, onConfirm: NxConfirm, onOpenPage: (String) -> Unit) {
     val ctx = LocalContext.current
     val c = LocalNexora.current
     val scope = rememberCoroutineScope()
@@ -113,26 +116,34 @@ private fun NxUploadPage(vm: ExplorerViewModel, actions: NexoraActions, onBack: 
     var folder by remember { mutableStateOf("") }
     var extract by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    val choices = remember(vm.cloudItems, vm.emptyFolders) { vm.folderChoices() }
+    val sessionTick by NexoraLink.changeTick.collectAsState()
+    // Hanya penanda informatif: status login TIDAK pernah mengunci tombol unggah.
+    val missing = remember(authState, sessionTick) { listOf("tdlib", "gdrive", "github").filter { NxSessions.check(ctx, it) is NxSessionCheck.Missing }.toSet() }
+    fun tag(id: String) = if (id in missing) " • belum login" else ""
+    val choices = remember(provider, vm.cloudItems, vm.remoteItems, vm.emptyFolders) { vm.folderChoices(provider) }
     NxSubpage("Unggah ke Nexora Cloud", onBack) {
         NxCard {
             CardTitle("1. Penyedia Cloud & Folder Tujuan")
             NxDropdown(
                 listOf(
-                    "tdlib" to "✈️ Telegram TDLib — Saved Messages / Channel",
-                    "gdrive" to "🇬 Google Drive (belum tersedia)",
-                    "github" to "🐙 GitHub Releases (belum tersedia)",
+                    "tdlib" to "✈️ Telegram TDLib — Saved Messages / Channel" + tag("tdlib"),
+                    "gdrive" to "🇬 Google Drive" + tag("gdrive"),
+                    "github" to "🐙 GitHub (repo)" + tag("github"),
                     "lokal" to "📱 Pustaka Lokal HP (Offline)"
                 ),
-                provider, { provider = it }, disabled = setOf("gdrive", "github")
+                provider, { provider = it; folder = "" }
             )
-            if (provider == "tdlib") {
+            if (provider != "lokal") {
                 NxDropdown(choices.map { it to (if (it.isEmpty()) "📁 Root (Utama)" else "📁 $it") }, folder, { folder = it })
+            }
+            if (provider == "tdlib") {
                 Note("Kosongkan/Root: berkas mengikuti pola arsip tanggal yang diatur di Personalisasi.")
-                if (!ready) {
-                    Text("⚠️ Login akun Telegram diperlukan untuk upload ke Telegram.", color = c.warning, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                if ("tdlib" in missing) {
+                    Text("⚠️ Belum ada sesi Telegram tersimpan. Tombol unggah tetap aktif; Anda akan diminta login saat menekannya.", color = c.warning, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                     NxButton("✈️ Login Telegram", kind = NxKind.Outline) { actions.openLogin() }
                 }
+            } else if (provider in missing) {
+                Text("⚠️ Kredensial layanan ini belum tersedia. Anda akan diminta login hanya saat menekan tombol unggah.", color = c.warning, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             }
         }
         NxCard {
@@ -160,17 +171,25 @@ private fun NxUploadPage(vm: ExplorerViewModel, actions: NexoraActions, onBack: 
         }
         NxButton(
             if (busy) "Memproses…" else "🚀 Mulai Upload Sekarang",
-            enabled = !busy && sources.isNotEmpty() && (provider != "tdlib" || ready)
+            enabled = !busy && sources.isNotEmpty()
         ) {
             val picked = sources
-            onConfirm("Mulai Unggah Berkas?", "${picked.size} berkas akan diproses ke " + nxSourceLabel(provider) + ".", false) {
-                scope.launch {
-                    busy = true
-                    val message = withContext(Dispatchers.IO) { NxTransferEngine.startUpload(ctx, vm.db, picked, provider, folder, extract) }
-                    NxUploadPicker.clear()
-                    vm.showToast(message)
-                    vm.refresh()
-                    busy = false
+            // Validasi terarah: hanya kredensial layanan yang DIPILIH yang diperiksa.
+            val check = NxSessions.check(ctx, provider)
+            if (check is NxSessionCheck.Missing) {
+                onConfirm("Login ${check.label} Diperlukan", check.reason + "\nBuka halaman login sekarang? Pilihan berkas Anda tetap tersimpan.", false) {
+                    if (check.page == "login") actions.openLogin() else onOpenPage(check.page)
+                }
+            } else {
+                onConfirm("Mulai Unggah Berkas?", "${picked.size} berkas akan diproses ke " + nxSourceLabel(provider) + ".", false) {
+                    scope.launch {
+                        busy = true
+                        val message = withContext(Dispatchers.IO) { NxTransferEngine.startUpload(ctx, vm.db, picked, provider, folder, extract) }
+                        NxUploadPicker.clear()
+                        vm.showToast(message)
+                        vm.refresh()
+                        busy = false
+                    }
                 }
             }
         }
@@ -179,16 +198,22 @@ private fun NxUploadPage(vm: ExplorerViewModel, actions: NexoraActions, onBack: 
 
 // ------------------------------------------------------------------ Transfer
 
+private fun nxTime(millis: Long): String = SimpleDateFormat("dd MMM HH:mm", Locale("id", "ID")).format(Date(millis))
+
 @Composable
 private fun NxTransferPage(vm: ExplorerViewModel, records: List<TransferRecord>, onBack: () -> Unit, onConfirm: NxConfirm) {
     val ctx = LocalContext.current
     val c = LocalNexora.current
     val scope = rememberCoroutineScope()
+    var section by remember { mutableStateOf("active") }
     val waiting = records.count { it.status == "Menunggu" }
     val running = records.count { it.status == "Berjalan" }
-    val done = records.count { it.status == "Selesai" }
+    val paused = records.filter { it.status == "Dijeda" }
+    val done = records.filter { it.status == "Selesai" }
     val failed = records.filter { it.status == "Gagal" }
+    val failedAll = records.filter { it.status == "Gagal" || it.status == "Dibatalkan" }
     val active = records.filter { it.status == "Menunggu" || it.status == "Berjalan" }
+    val activeAndPaused = records.filter { it.status == "Menunggu" || it.status == "Berjalan" || it.status == "Dijeda" }
 
     fun retry(list: List<TransferRecord>) {
         scope.launch {
@@ -206,57 +231,116 @@ private fun NxTransferPage(vm: ExplorerViewModel, records: List<TransferRecord>,
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 NxStat("$waiting", "Menunggu")
                 NxStat("$running", "Berjalan", tint = c.primary)
-                NxStat("$done", "Selesai", tint = c.success)
-                NxStat("${failed.size}", "Gagal", tint = if (failed.isNotEmpty()) c.danger else null)
+                NxStat("${paused.size}", "Dijeda", tint = if (paused.isNotEmpty()) c.warning else null)
+                NxStat("${done.size}", "Selesai", tint = c.success)
+                NxStat("${failedAll.size}", "Gagal", tint = if (failedAll.isNotEmpty()) c.danger else null)
             }
         }
-        NxCard {
-            CardTitle("⚠️ Daftar Upload Gagal (Bisa Diulangi)")
-            Note("Jika sinyal terputus atau terjadi galat, ketuk ↻ Ulangi untuk memasukkan kembali ke antrean.")
-            if (failed.isEmpty()) Note("Tidak ada transfer gagal. 🎉")
-            failed.forEach { r ->
-                val canRetry = NxTransferEngine.canRetry(ctx, r)
-                Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(r.name, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(r.direction + " • " + r.message, color = c.danger, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            NxChip("⏳ Aktif/Dijeda (${activeAndPaused.size})", section == "active") { section = "active" }
+            NxChip("✓ Berhasil (${done.size})", section == "done") { section = "done" }
+            NxChip("⚠ Gagal (${failedAll.size})", section == "failed") { section = "failed" }
+        }
+
+        if (section == "active") NxCard {
+            CardTitle("Sedang Berjalan / Dijeda")
+            Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    NxButton("⏸ Jeda Semua", kind = NxKind.Outline, enabled = active.isNotEmpty()) {
+                        scope.launch {
+                            val n = withContext(Dispatchers.IO) { NxTransferControl.pauseAll(ctx, vm.db, active) }
+                            vm.showToast(if (n > 0) "$n transfer dijeda." else "Tidak ada transfer yang dapat dijeda.")
+                        }
                     }
-                    if (canRetry) NxMiniButton("↻ Ulangi") { retry(listOf(r)) }
-                    else Text("tidak dapat diulang", color = c.muted, fontSize = 10.sp)
+                }
+                Box(Modifier.weight(1f)) {
+                    NxButton("▶ Lanjutkan Semua", enabled = paused.isNotEmpty()) {
+                        scope.launch {
+                            val n = withContext(Dispatchers.IO) { NxTransferControl.resumeAll(ctx, vm.db, paused) }
+                            vm.showToast(if (n > 0) "$n transfer dilanjutkan." else "Tidak ada transfer yang dapat dilanjutkan.")
+                        }
+                    }
                 }
             }
-        }
-        NxCard {
-            CardTitle("Antrean Berjalan & Selesai")
-            if (active.isEmpty() && done == 0) Note("Antrean kosong.")
-            active.forEach { r ->
-                Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(r.name, Modifier.weight(1f), color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Note("Unggahan berkas besar (chunk) dan unduhan Telegram melanjutkan dari bagian yang sudah selesai; transfer lain diulang dari awal bagian berkasnya.")
+            if (activeAndPaused.isEmpty()) Note("Tidak ada transfer aktif.")
+            activeAndPaused.forEach { r ->
+                val isPaused = r.status == "Dijeda"
+                Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Text(r.name, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${r.direction} • ${if (isPaused) "⏸ Dijeda" else r.status} • ${r.progress}% • ${nxSize(r.bytesDone)} / ${nxSize(r.bytesTotal)}",
+                        color = if (isPaused) c.warning else c.muted, fontSize = 10.5.sp
+                    )
+                    LinearProgressIndicator(progress = { (r.progress / 100f).coerceIn(0f, 1f) }, color = if (isPaused) c.warning else c.primary, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                    if (isPaused || r.status == "Menunggu") Text(r.message, color = c.muted, fontSize = 10.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        if (isPaused) NxMiniButton("▶ Lanjut") {
+                            scope.launch {
+                                val ok = withContext(Dispatchers.IO) { NxTransferControl.resume(ctx, vm.db, r) }
+                                vm.showToast(if (ok) "${r.name} dilanjutkan." else "Tidak dapat dilanjutkan; lihat tab Gagal.")
+                            }
+                        } else if (NxTransferEngine.canRetry(ctx, r)) NxMiniButton("⏸ Jeda") {
+                            scope.launch {
+                                val ok = withContext(Dispatchers.IO) { NxTransferControl.pause(ctx, vm.db, r) }
+                                vm.showToast(if (ok) "${r.name} dijeda." else "Transfer ini tidak dapat dijeda.")
+                            }
+                        }
                         NxMiniButton("Batalkan") {
                             scope.launch {
                                 withContext(Dispatchers.IO) {
                                     val workId = vm.db.workId(r.id)
-                                    if (workId != null) runCatching {
-                                        WorkManager.getInstance(ctx).cancelWorkById(UUID.fromString(workId))
-                                        vm.db.updateTransfer(r.id, "Dibatalkan", "Pembatalan diminta")
-                                    }
+                                    if (workId != null) runCatching { WorkManager.getInstance(ctx).cancelWorkById(UUID.fromString(workId)) }
+                                    NxTransferControl.clearPause(r.id)
+                                    vm.db.updateTransfer(r.id, "Dibatalkan", "Dibatalkan pengguna")
+                                    runCatching { TdCloud.get(ctx).discardChunkResume("t${r.id}") }
                                 }
-                                vm.showToast("Pembatalan diminta untuk ${r.name}.")
+                                vm.showToast("${r.name} dibatalkan.")
                             }
                         }
                     }
-                    Text("${r.direction} • ${r.status} • ${r.progress}% • ${nxSize(r.bytesDone)} / ${nxSize(r.bytesTotal)}", color = c.muted, fontSize = 10.5.sp)
-                    LinearProgressIndicator(progress = { (r.progress / 100f).coerceIn(0f, 1f) }, color = c.primary, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
                 }
             }
-            records.filter { it.status == "Selesai" }.take(8).forEach { r ->
-                Text("✓ ${r.name} • ${r.direction}", color = c.success, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 2.dp))
+        }
+
+        if (section == "done") NxCard {
+            CardTitle("Berhasil / Sukses")
+            if (done.isEmpty()) Note("Belum ada transfer yang selesai.")
+            done.forEach { r ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Text("✓ ${r.name}", color = c.success, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${r.direction} • ${nxTime(r.createdAt)} • ${nxSize(r.bytesTotal)}", color = c.muted, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (r.message.isNotBlank()) Text(r.message, color = c.muted, fontSize = 10.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             }
             NxButton("Bersihkan Riwayat Selesai", kind = NxKind.Outline) {
                 scope.launch {
                     val removed = withContext(Dispatchers.IO) { vm.db.clearFinishedTransfers() }
                     vm.showToast("$removed riwayat selesai dihapus.")
+                }
+            }
+        }
+
+        if (section == "failed") NxCard {
+            CardTitle("⚠️ Gagal (Bisa Dicoba Lagi)")
+            Note("Penyebab ditampilkan di bawah tiap item. Setelah masalahnya dibereskan (sinyal, login, izin folder), ketuk ↻ Coba Lagi.")
+            if (failedAll.isEmpty()) Note("Tidak ada transfer gagal. 🎉")
+            failedAll.forEach { r ->
+                val canRetry = NxTransferEngine.canRetry(ctx, r)
+                Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Text((if (r.status == "Dibatalkan") "⊘ " else "✕ ") + r.name, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${r.direction} • ${r.status} • ${nxTime(r.createdAt)}", color = c.muted, fontSize = 10.5.sp)
+                    Text(r.message.ifBlank { "Tidak ada detail galat." }, color = c.danger, fontSize = 11.sp, maxLines = 6, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+                    Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (canRetry) NxMiniButton("↻ Coba Lagi") { retry(listOf(r)) }
+                        else Text("tidak dapat diulang (data pemicu tidak tersimpan)", color = c.muted, fontSize = 10.sp)
+                    }
+                }
+            }
+            if (failedAll.isNotEmpty()) NxButton("Bersihkan Riwayat Gagal", kind = NxKind.Outline) {
+                scope.launch {
+                    val removed = withContext(Dispatchers.IO) { vm.db.clearFinishedTransfers() }
+                    vm.showToast("$removed riwayat dihapus.")
                 }
             }
         }

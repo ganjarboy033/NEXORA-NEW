@@ -122,6 +122,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Folder custom / Kartu SD untuk "Pindahkan ke Cloud / Folder" dan unduh batch (SAF: ACTION_OPEN_DOCUMENT_TREE). */
+    private val pickCustomDir = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                NxCustomFolder.set(this, uri.toString())
+                Toast.makeText(this, "Folder tujuan custom disimpan", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Izin folder tidak dapat disimpan: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     /** Pilih berkas untuk halaman Upload (UI baru). Hasil ditampung di [NxUploadPicker]. */
     private val pickUploadFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -152,7 +165,7 @@ class MainActivity : ComponentActivity() {
         NxBackupBridge.pendingExport = null
         if (uri != null && bytes != null) {
             lifecycleScope.launch {
-                val ok = withContext(Dispatchers.IO) { runCatching { contentResolver.openOutputStream(uri, "w")!!.use { it.write(bytes) } }.isSuccess }
+                val ok = withContext(Dispatchers.IO) { runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes); it.flush() } }.isSuccess }
                 Toast.makeText(this@MainActivity, if (ok) "Backup tersimpan." else "Gagal menyimpan backup.", Toast.LENGTH_LONG).show()
             }
         }
@@ -424,7 +437,8 @@ class MainActivity : ComponentActivity() {
                     openFile = { file, mime -> openFile(file, mime) },
                     openUrl = { url -> openUrl(url) },
                     createBackupFile = { name -> createNexoraBackup.launch(name) },
-                    openBackupFile = { openNexoraBackup.launch(arrayOf("*/*")) }
+                    openBackupFile = { openNexoraBackup.launch(arrayOf("*/*")) },
+                    pickCustomFolder = { pickCustomDir.launch(NxSaf.sdCardInitialUri(this@MainActivity)) }
                 ),
                 legacy = { legacyName ->
                 var legacyTab by remember(legacyName) { mutableStateOf(legacyName) }

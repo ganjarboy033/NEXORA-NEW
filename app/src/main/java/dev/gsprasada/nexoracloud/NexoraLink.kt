@@ -49,6 +49,7 @@ internal object NxHttp {
             response.body!!.byteStream().use { input: InputStream ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Transfer dijeda atau dibatalkan")
                     val n = input.read(buffer)
                     if (n < 0) break
                     out.write(buffer, 0, n)
@@ -69,6 +70,7 @@ internal object NxHttp {
             file.inputStream().use { input ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Transfer dijeda atau dibatalkan")
                     val n = input.read(buffer)
                     if (n < 0) break
                     sink.write(buffer, 0, n)

@@ -104,12 +104,17 @@ class LocalFileDatabase(context: Context) : SQLiteOpenHelper(context, "nexora_lo
         "SELECT work_id FROM transfer WHERE id=?", arrayOf(id.toString())
     ).use { if (it.moveToFirst()) it.getString(0).takeIf { value -> value.isNotBlank() } else null }
 
+    /**
+     * Transfer berstatus "Dijeda" kebal terhadap pembaruan nyasar dari worker yang sedang dihentikan;
+     * hanya "Dijeda", "Selesai" (tuntas tepat sebelum jeda diproses) dan "Dibatalkan" (pembatalan pengguna) yang boleh menimpanya.
+     */
     @Synchronized fun updateTransfer(id: Long, status: String, message: String) {
         val values = ContentValues().apply {
             put("status", status); put("pesan", message)
             if (status == "Selesai" || status == "Gagal" || status == "Dibatalkan") put("selesai", System.currentTimeMillis())
         }
-        writableDatabase.update("transfer", values, "id=?", arrayOf(id.toString()))
+        val where = if (status == "Selesai" || status == "Dijeda" || status == "Dibatalkan") "id=?" else "id=? AND status != 'Dijeda'"
+        writableDatabase.update("transfer", values, where, arrayOf(id.toString()))
     }
 
     @Synchronized fun updateTransferProgress(id: Long, copied: Long, total: Long) {
@@ -120,8 +125,20 @@ class LocalFileDatabase(context: Context) : SQLiteOpenHelper(context, "nexora_lo
             put("byte_selesai", copied); put("byte_total", safeTotal)
             put("pesan", "$percent% • $copied / $safeTotal byte")
         }
+        writableDatabase.update("transfer", values, "id=? AND status != 'Dijeda'", arrayOf(id.toString()))
+    }
+
+    @Synchronized fun transferStatus(id: Long): String? = readableDatabase.rawQuery(
+        "SELECT status FROM transfer WHERE id=?", arrayOf(id.toString())
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    /** Mengembalikan transfer dijeda ke antrean (tanpa penjagaan "Dijeda"). */
+    @Synchronized fun resumeTransfer(id: Long) {
+        val values = ContentValues().apply { put("status", "Menunggu"); put("pesan", "Dilanjutkan • dalam antrean"); putNull("selesai") }
         writableDatabase.update("transfer", values, "id=?", arrayOf(id.toString()))
     }
+
+    @Synchronized fun deleteTransfer(id: Long) { writableDatabase.delete("transfer", "id=?", arrayOf(id.toString())) }
 
     /** Hapus hanya riwayat terminal; pekerjaan aktif tidak disentuh. */
     @Synchronized fun clearFinishedTransfers(): Int = writableDatabase.delete(
@@ -130,7 +147,7 @@ class LocalFileDatabase(context: Context) : SQLiteOpenHelper(context, "nexora_lo
 
     @Synchronized fun listTransfers(): List<TransferRecord> {
         val result = mutableListOf<TransferRecord>()
-        readableDatabase.rawQuery("SELECT id,nama,arah,status,dibuat,pesan,progres,byte_selesai,byte_total,work_id FROM transfer ORDER BY id DESC LIMIT 100", null).use { c ->
+        readableDatabase.rawQuery("SELECT id,nama,arah,status,dibuat,pesan,progres,byte_selesai,byte_total,work_id FROM transfer ORDER BY id DESC LIMIT 500", null).use { c ->
             while (c.moveToNext()) result += TransferRecord(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), c.getString(5), c.getInt(6), c.getLong(7), c.getLong(8), c.getString(9))
         }
         return result

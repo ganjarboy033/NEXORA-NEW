@@ -538,7 +538,7 @@ class TdCloud private constructor(private val context: Context) {
 
     // ------------------------------------------------------------ upload
 
-    fun upload(file: File, folder: String? = null, onProgress: (Long, Long) -> Unit = { _, _ -> }): String {
+    fun upload(file: File, folder: String? = null, onProgress: (Long, Long) -> Unit = { _, _ -> }, resume: NxResumeHook? = null): String {
         require(file.isFile && file.canRead()) { "File lokal tidak dapat dibaca." }
         val total = file.length()
         require(total > 0L) { "File kosong tidak dapat diunggah ke Telegram." }
@@ -555,7 +555,7 @@ class TdCloud private constructor(private val context: Context) {
                 val caption = TdCaption(targetFolder, file.name, sha, 0L, null, 0, 0, 0L)
                 headId = sendDocument(chat, file, caption.render()) { sent -> report(sent.coerceAtMost(total), total) }.id
             } else {
-                headId = uploadChunked(chat, file, total, targetFolder, sha, report)
+                headId = uploadChunked(chat, file, total, targetFolder, sha, report, resume)
             }
             report(total, total)
             activity.record("upload", headId, file.name, JSONObject().put("byte_size", total).put("folder", targetFolder))
@@ -568,15 +568,56 @@ class TdCloud private constructor(private val context: Context) {
         }
     }
 
-    private fun uploadChunked(chat: Long, file: File, total: Long, folder: String, sha: String, onProgress: (Long, Long) -> Unit): Long {
-        val group = UUID.randomUUID().toString().replace("-", "").take(10)
+    // ---- status unggahan chunk yang dapat dilanjutkan (jeda/lanjut)
+    private val chunkPrefs get() = context.getSharedPreferences("nexora_chunk_resume", Context.MODE_PRIVATE)
+
+    /** Membuang status chunk tersimpan beserta pesan chunk yang sudah terkirim (dipanggil saat transfer dibatalkan/gagal permanen). */
+    fun discardChunkResume(key: String) {
+        val raw = chunkPrefs.getString(key, null) ?: return
+        chunkPrefs.edit().remove(key).apply()
+        runCatching {
+            val o = JSONObject(raw)
+            val ids = o.getJSONArray("sent")
+            val list = LongArray(ids.length()) { ids.getLong(it) }
+            if (list.isNotEmpty() && TdClient.isReady) TdClient.call(TdApi.DeleteMessages(o.getLong("chat"), list, true))
+        }
+    }
+
+    private fun uploadChunked(chat: Long, file: File, total: Long, folder: String, sha: String, onProgress: (Long, Long) -> Unit, resume: NxResumeHook? = null): Long {
         val count = ((total + chunkBytes() - 1) / chunkBytes()).toInt()
-        val dir = File(File(context.cacheDir, "td_chunks"), group).apply { mkdirs() }
         val sentIds = ArrayList<Long>()
-        var uploaded = 0L
+        var group = UUID.randomUUID().toString().replace("-", "").take(10)
+        // Lanjutkan dari chunk yang sudah terkirim bila status tersimpan cocok dengan berkas yang sama.
+        resume?.let { hook ->
+            runCatching {
+                val o = JSONObject(chunkPrefs.getString(hook.key, null) ?: return@runCatching)
+                if (o.getString("sha") == sha && o.getInt("count") == count && o.getLong("chat") == chat && o.getString("folder") == folder) {
+                    val ids = o.getJSONArray("sent")
+                    for (i in 0 until ids.length()) sentIds.add(ids.getLong(i))
+                    group = o.getString("group")
+                }
+            }
+        }
+        val dir = File(File(context.cacheDir, "td_chunks"), group).apply { mkdirs() }
+        var uploaded = sentIds.size.toLong() * chunkBytes()
+        fun saveState() {
+            if (resume == null) return
+            chunkPrefs.edit().putString(resume.key, JSONObject().put("sha", sha).put("count", count).put("chat", chat).put("folder", folder)
+                .put("group", group).put("sent", org.json.JSONArray(sentIds)).toString()).apply()
+        }
+        var finished = false
         try {
             file.inputStream().buffered().use { input ->
-                for (i in 1..count) {
+                // Lewati byte chunk yang sudah terkirim.
+                var skip = uploaded
+                val trash = ByteArray(256 * 1024)
+                while (skip > 0) {
+                    val n = input.read(trash, 0, minOf(trash.size.toLong(), skip).toInt())
+                    if (n < 0) throw IOException("Berkas lebih pendek dari yang tercatat saat jeda; mulai ulang unggahan.")
+                    skip -= n
+                }
+                if (uploaded > 0) onProgress(uploaded.coerceAtMost(total), total)
+                for (i in (sentIds.size + 1)..count) {
                     val partSize = minOf(chunkBytes(), total - (i - 1) * chunkBytes())
                     val part = File(dir, file.name + ".part" + i.toString().padStart(3, '0'))
                     copyExactly(input, part, partSize)
@@ -585,15 +626,24 @@ class TdCloud private constructor(private val context: Context) {
                         val base = uploaded
                         val sent = sendDocument(chat, part, caption.render()) { s -> onProgress((base + s).coerceAtMost(total), total) }
                         sentIds.add(sent.id)
+                        saveState()
                     } finally {
                         part.delete()
                     }
                     uploaded += partSize
                 }
             }
+            finished = true
+            resume?.let { chunkPrefs.edit().remove(it.key).apply() }
             return sentIds.first()
         } catch (e: Exception) {
-            if (sentIds.isNotEmpty()) runCatching { TdClient.call(TdApi.DeleteMessages(chat, sentIds.toLongArray(), true)) }
+            // Jeda: pertahankan chunk terkirim + status agar dapat dilanjutkan; selain itu bersihkan seperti semula.
+            if (resume != null && resume.paused()) {
+                saveState()
+            } else {
+                if (sentIds.isNotEmpty()) runCatching { TdClient.call(TdApi.DeleteMessages(chat, sentIds.toLongArray(), true)) }
+                resume?.let { chunkPrefs.edit().remove(it.key).apply() }
+            }
             throw e
         } finally {
             dir.deleteRecursively()

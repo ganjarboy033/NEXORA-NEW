@@ -86,7 +86,9 @@ class NexoraActions(
     val openFile: (File, String) -> Unit,
     val openUrl: (String) -> Unit,
     val createBackupFile: (String) -> Unit,
-    val openBackupFile: () -> Unit
+    val openBackupFile: () -> Unit,
+    /** Pemilih folder custom / Kartu SD (Storage Access Framework, ACTION_OPEN_DOCUMENT_TREE). */
+    val pickCustomFolder: () -> Unit = {}
 )
 
 sealed interface NxDlg {
@@ -96,6 +98,7 @@ sealed interface NxDlg {
     data class Delete(val targets: List<NxItem>) : NxDlg
     data class Move(val targets: List<NxItem>, val copy: Boolean) : NxDlg
     data class Download(val item: NxItem) : NxDlg
+    data class DownloadBatch(val targets: List<NxItem>) : NxDlg
     data class Labels(val item: NxItem) : NxDlg
 }
 
@@ -185,6 +188,7 @@ fun NexoraRoot(
                     ) {
                         Text("${vm.selected.size} dipilih", Modifier.weight(1f), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         BatchBtn("☑ Semua") { vm.selectAll(tab == "gallery") }
+                        BatchBtn("⬇️") { if (vm.selected.isNotEmpty()) dlg = NxDlg.DownloadBatch(vm.selectedTargets()) else vm.showToast("Pilih item terlebih dahulu.") }
                         BatchBtn("🚀") { if (vm.selected.isNotEmpty()) dlg = NxDlg.Move(vm.selectedTargets(), false) else vm.showToast("Pilih item terlebih dahulu.") }
                         BatchBtn("📋") { if (vm.selected.isNotEmpty()) dlg = NxDlg.Move(vm.selectedTargets(), true) else vm.showToast("Pilih item terlebih dahulu.") }
                         BatchBtn("🗑️") { if (vm.selected.isNotEmpty()) dlg = NxDlg.Delete(vm.selectedTargets()) else vm.showToast("Pilih item terlebih dahulu.") }
@@ -283,6 +287,7 @@ fun NexoraRoot(
                             confirm("Ekstrak Arsip ZIP?", "Isi ZIP akan dibongkar dan diunggah sebagai berkas terpisah ke folder ini.", false) { vm.extractZipHere(item) }
                         }
                     }
+                    if (item.isFolder) NxSheetAction("⬇️", "Unduh Folder (struktur dipertahankan)") { menuItem = null; dlg = NxDlg.DownloadBatch(listOf(item)) }
                     NxSheetAction("🚀", "Pindahkan ke Cloud / Folder Lain (Move)") { menuItem = null; dlg = NxDlg.Move(listOf(item), false) }
                     if (!item.isFolder) NxSheetAction("📋", "Salin ke Cloud / Folder Lain (Copy)") { menuItem = null; dlg = NxDlg.Move(listOf(item), true) }
                     NxSheetAction("✏️", "Ubah Nama (Rename)") { menuItem = null; dlg = NxDlg.Rename(item) }
@@ -570,24 +575,33 @@ private fun NxDialogContent(d: NxDlg, vm: ExplorerViewModel, actions: NexoraActi
             }
             val choices = remember(provider, vm.cloudItems, vm.remoteItems, vm.emptyFolders) { vm.folderChoices(provider) }
             val storages = remember(vm.channels, vm.activeTarget) { vm.storageChoices() }
+            val customTick by NxCustomFolder.tick.collectAsState()
+            val customUri = remember(customTick) { NxCustomFolder.get(moveCtx) }
             DialogTitle(if (d.copy) "Salin ke Cloud / Folder" else "Pindahkan ke Cloud / Folder")
             Text(if (d.targets.size == 1) d.targets.first().name else "${d.targets.size} item dipilih", color = c.muted, fontSize = 12.sp)
             Text("1. Penyimpanan Tujuan", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
             NxDropdown(
                 listOf("tdlib" to "✈️ Telegram", "github" to "🐙 GitHub" + if ("github" in offline) " (belum terhubung)" else "",
-                    "gdrive" to "🇬 Google Drive" + if ("gdrive" in offline) " (belum terhubung)" else "", "lokal" to "📱 Pustaka Lokal HP"),
+                    "gdrive" to "🇬 Google Drive" + if ("gdrive" in offline) " (belum terhubung)" else "", "lokal" to "📱 Pustaka Lokal HP",
+                    "device" to "💾 Folder Custom / Kartu SD (pilih sendiri)"),
                 provider, { provider = it; folder = "" }, disabled = offline
             )
             if (provider == "tdlib" && storages.size > 1) {
                 Text("Channel / chat Telegram", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
                 NxDropdown(storages.map { it.first.toString() to it.second }, chat.toString(), { chat = it.toLongOrNull() ?: 0L })
             }
-            if (provider != "lokal") {
+            if (provider == "device") {
+                Text("2. Folder Tujuan di Perangkat / Kartu SD", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+                Text("📂 " + NxSaf.label(customUri), color = c.primary, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
+                NxButton("🔍 Pilih Folder / Kartu SD (Storage Access Framework)", kind = NxKind.Outline) { actions.pickCustomFolder() }
+                Text("Struktur folder dipertahankan. Pindah: sumber Telegram/Pustaka dihapus (Sampah) setelah salinan sukses; GitHub/Drive tidak dihapus.", color = c.muted, fontSize = 11.sp)
+            }
+            if (provider != "lokal" && provider != "device") {
                 Text("2. Folder Tujuan", color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
                 NxDropdown(choices.map { it to (if (it.isEmpty()) "📁 Root (Utama)" else "📁 $it") }, folder, { folder = it })
             }
             if (provider == "tdlib" && chat != 0L) Text("Antar channel: file disalin di server Telegram tanpa unduh/unggah ulang.", color = c.muted, fontSize = 11.sp)
-            NxButton("Konfirmasi & Jalankan") {
+            NxButton("Konfirmasi & Jalankan", enabled = provider != "device" || customUri != null) {
                 onClose()
                 vm.transferItems(d.targets, NxTarget(provider, folder, chat), !d.copy)
             }
@@ -611,6 +625,33 @@ private fun NxDialogContent(d: NxDlg, vm: ExplorerViewModel, actions: NexoraActi
                 }
             }
             NxButton("Konfirmasi & Mulai Unduh", enabled = tree != null) { onClose(); vm.enqueueDownload(d.item, useCache) }
+            NxButton("Batal", kind = NxKind.Outline, onClick = onClose)
+        }
+        is NxDlg.DownloadBatch -> {
+            val bCtx = LocalContext.current
+            val folderTick by NxTransferEngine.folderTick.collectAsState()
+            val customTick by NxCustomFolder.tick.collectAsState()
+            val stdTree = remember(folderTick) { NxTransferEngine.downloadTreeUri(bCtx) }
+            val customTree = remember(customTick) { NxCustomFolder.get(bCtx) }
+            var useCustom by remember { mutableStateOf(false) }
+            var useCache by remember { mutableStateOf(true) }
+            val tree = if (useCustom) customTree else stdTree
+            val folderCount = d.targets.count { it.isFolder }
+            DialogTitle("⬇️ Unduh ${d.targets.size} Item Sekaligus")
+            Text("${d.targets.size - folderCount} berkas • $folderCount folder (isi folder diunduh rekursif, struktur direktori dipertahankan)", color = c.muted, fontSize = 12.sp)
+            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NxChip("📁 Folder unduhan", !useCustom) { useCustom = false }
+                NxChip("💾 Custom / Kartu SD", useCustom) { useCustom = true }
+            }
+            Text("📂 " + NxSaf.label(tree), color = c.primary, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
+            NxButton(if (useCustom) "🔍 Pilih Folder / Kartu SD" else "🔍 Pilih / Ganti Folder (OpenDocumentTree)", kind = NxKind.Outline) {
+                if (useCustom) actions.pickCustomFolder() else actions.pickDownloadFolder()
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Gunakan Cache Sesi jika sudah terunduh", Modifier.weight(1f), color = c.text, fontSize = 12.sp)
+                Checkbox(useCache, { useCache = it }, colors = CheckboxDefaults.colors(checkedColor = c.primary))
+            }
+            NxButton("Konfirmasi & Mulai Unduh Batch", enabled = tree != null) { onClose(); vm.enqueueBatchDownload(d.targets, tree, useCache) }
             NxButton("Batal", kind = NxKind.Outline, onClick = onClose)
         }
         is NxDlg.Labels -> {

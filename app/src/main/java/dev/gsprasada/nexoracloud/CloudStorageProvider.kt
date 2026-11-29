@@ -51,7 +51,7 @@ class TdlibCloudProvider(private val cloud: TdCloud) : CloudStorageProvider {
     override fun upload(file: File, onProgress: (Long, Long) -> Unit): String = cloud.upload(file, null, onProgress)
 
     /** Upload ke folder tertentu ([folder] null = ikuti pola arsip). */
-    fun uploadTo(file: File, folder: String?, onProgress: (Long, Long) -> Unit): String = cloud.upload(file, folder, onProgress)
+    fun uploadTo(file: File, folder: String?, onProgress: (Long, Long) -> Unit, resume: NxResumeHook? = null): String = cloud.upload(file, folder, onProgress, resume)
 
     override fun download(fileId: Long, output: OutputStream, onProgress: (Long, Long) -> Unit): Long =
         cloud.download(fileId, output, onProgress)
